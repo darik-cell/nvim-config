@@ -188,8 +188,8 @@ local function is_regular_file_window(win, tabpage)
 end
 
 get_terminal = function(slot, tabpage)
-  local st = state(tabpage)
-  local term = st.terminals[slot]
+  local st = workspace.find_state(tabpage)
+  local term = st and st.terminals[slot]
   if not term then
     return nil
   end
@@ -203,7 +203,8 @@ get_terminal = function(slot, tabpage)
 end
 
 local function bottom_window(tabpage)
-  local st = state(tabpage)
+  local st = workspace.find_state(tabpage)
+  if not st then return nil end
   local win = st.bottom_win
   if not valid_tab_win(win, tabpage) then
     st.bottom_win = nil
@@ -257,16 +258,6 @@ local function apply_bottom_window_state(win)
   end)
 end
 
-local function visible_bottom_slot(tabpage)
-  local win = bottom_window(tabpage)
-  if not win then
-    return nil
-  end
-
-  local buf = vim.api.nvim_win_get_buf(win)
-  return vim.b[buf].nvim_alt_terminal_slot
-end
-
 local function remember_bottom_height(tabpage, win)
   tabpage = tabpage or workspace.current_tab()
   win = win or bottom_window(tabpage)
@@ -313,8 +304,16 @@ local function update_bottom_terminal_locals(term, slot)
   })
 end
 
+local function job_running(job)
+  return job and vim.fn.jobwait({ job }, 0)[1] == -1
+end
+
 local function focus_mode(normal_mode)
+  local win, buf = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+  local job = vim.b[buf].terminal_job_id
   vim.schedule(function()
+    if vim.api.nvim_get_current_win() ~= win or vim.api.nvim_get_current_buf() ~= buf
+      or vim.b[buf].terminal_job_id ~= job or not job_running(job) then return end
     if normal_mode then
       vim.cmd.stopinsert()
     else
@@ -344,7 +343,7 @@ local function create_bottom_terminal(slot)
     cwd = workspace.current_cwd(),
     on_exit = function()
       vim.schedule(function()
-        M.on_bottom_terminal_exit(tabpage, slot, bufnr)
+        M.on_bottom_terminal_exit(bufnr)
       end)
     end,
   })
@@ -417,15 +416,6 @@ local function next_free_slot()
       return slot
     end
   end
-end
-
-local function agent_is_running(term)
-  if not term or not term.job_id then
-    return false
-  end
-
-  local status = vim.fn.jobwait({ term.job_id }, 0)[1]
-  return status == -1
 end
 
 local function tracked_agent_window(tabpage)
@@ -508,7 +498,7 @@ local function ensure_agent_term()
   local st = state()
   local term = st.agent_term
 
-  if term and vim.api.nvim_buf_is_valid(term.bufnr) and agent_is_running(term) then
+  if term and vim.api.nvim_buf_is_valid(term.bufnr) and job_running(term.job_id) then
     return term
   end
 
@@ -523,6 +513,11 @@ local function ensure_agent_term()
 
   st.agent_term = term
   return term
+end
+
+-- Ask Pi for OSC 7501 only in agent shells. Respect an explicit opt-out.
+local function agent_env()
+  return { PI_PROGRAM_STATUS = vim.env.PI_PROGRAM_STATUS or "1" }
 end
 
 local function open_agent_terminal(opts)
@@ -541,29 +536,14 @@ local function open_agent_terminal(opts)
 
   apply_agent_window_state(win, term.bufnr)
 
-  if not agent_is_running(term) then
-    term.job_id = vim.fn.termopen(shell, { cwd = cwd })
+  if not job_running(term.job_id) then
+    term.job_id = vim.fn.termopen(shell, { cwd = cwd, env = agent_env() })
     mark_agent_buffer(term.bufnr)
     apply_agent_window_state(win, term.bufnr)
   end
 
   focus_mode(opts.normal_mode == true)
   return term
-end
-
-local function paste(text, term)
-  local chan = channel_for(term)
-  if not chan then
-    vim.notify("Terminal channel is not ready yet", vim.log.levels.WARN)
-    return false
-  end
-
-  local payload = "\27[200~" .. text .. "\27[201~"
-  local ok, err = pcall(vim.api.nvim_chan_send, chan, payload)
-  if not ok then
-    vim.notify("Не удалось передать промпт: " .. tostring(err), vim.log.levels.ERROR)
-  end
-  return ok
 end
 
 -- Start a fresh shell in a restored buffer, keeping the existing tab/slot layout.
@@ -578,11 +558,16 @@ function M.restore_job(bufnr, tabpage, item, argv, cwd)
     st.agent_term = term
     mark_agent_buffer(bufnr, tabpage)
   end
-  term.job_id = vim.fn.jobstart(argv, { term = true, cwd = cwd, on_exit = function()
-    if item.role == "shell" and tabpage then
-      vim.schedule(function() M.on_bottom_terminal_exit(tabpage, item.slot, bufnr) end)
-    end
-  end })
+  term.job_id = vim.fn.jobstart(argv, {
+    term = true,
+    cwd = cwd,
+    env = item.role == "agent" and agent_env() or nil,
+    on_exit = function()
+      if item.role == "shell" and tabpage then
+        vim.schedule(function() M.on_bottom_terminal_exit(bufnr) end)
+      end
+    end,
+  })
   local ctx = workspace.prompt_contexts[item.prompt_context_id]
   if ctx then
     workspace.bind_prompt_context(ctx, bufnr, term.job_id)
@@ -601,6 +586,40 @@ function M.restore_job(bufnr, tabpage, item, argv, cwd)
     end
   end
   return term.job_id
+end
+
+-- restore_job starts each buffer once. Reattach shared/hidden slots to every
+-- tab that referenced them, without reinitializing unrelated live tabs.
+function M.restore_layout(tab, saved, buffers)
+  local st = state(tab)
+  st.bottom_terminal_height = saved.bottom_height or 14
+  st.last_terminal_slot = saved.last_slot
+  st.terminal_history = saved.terminal_history or {}
+  local function restored(buf)
+    return { bufnr = buf, job_id = vim.b[buf].terminal_job_id, tabpage = tab }
+  end
+  for slot, key in pairs(saved.slots or {}) do
+    local index, buf = tonumber(slot), buffers[key]
+    if index and buf then st.terminals[index] = st.terminals[index] or restored(buf) end
+  end
+  if buffers[saved.agent] then st.agent_term = st.agent_term or restored(buffers[saved.agent]) end
+  local active = vim.api.nvim_tabpage_get_win(tab)
+  if is_regular_file_window(active, tab) then st.last_file_win = active end
+  -- :tab split can show a terminal without an explicit slot in this tab's snapshot.
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+    local buf = vim.api.nvim_win_get_buf(win)
+    local slot = vim.b[buf].nvim_alt_terminal_slot
+    if vim.b[buf].nvim_alt_bottom_terminal and type(slot) == "number" then
+      st.terminals[slot] = st.terminals[slot] or restored(buf)
+      st.bottom_win = win
+      vim.w[win].nvim_alt_bottom_window = true
+    elseif vim.b[buf].nvim_alt_agent_terminal then
+      st.agent_term = st.agent_term or restored(buf)
+      st.agent_win = win
+    elseif not is_regular_file_window(st.last_file_win, tab) and is_regular_file_window(win, tab) then
+      st.last_file_win = win
+    end
+  end
 end
 
 function M.is_bottom_window(win)
@@ -659,7 +678,7 @@ function M.cleanup_tab(tabpage)
     end
   end
 
-  local st = workspace.state_by_tab[tabpage]
+  local st = workspace.find_state(tabpage)
   if st then
     for _, term in pairs(st.terminals) do
       collect(term)
@@ -689,8 +708,9 @@ function M.cleanup_tab(tabpage)
         return owner
       end
     end
-    for owner, other in pairs(workspace.state_by_tab) do
-      if owner ~= tabpage and vim.api.nvim_tabpage_is_valid(owner) then
+    for _, owner in ipairs(vim.api.nvim_list_tabpages()) do
+      local other = workspace.find_state(owner)
+      if owner ~= tabpage and other then
         if other.agent_term and other.agent_term.bufnr == bufnr then
           return owner
         end
@@ -719,18 +739,10 @@ function M.cleanup_tab(tabpage)
   end
 end
 
-function M.on_bottom_terminal_exit(tabpage, slot, bufnr)
-  local st = workspace.state_by_tab[tabpage]
-  if not vim.api.nvim_tabpage_is_valid(tabpage) or not st then
-    return
-  end
-  local term = st.terminals[slot]
-  if not term or term.bufnr ~= bufnr then
-    return
-  end
-
+local function remove_slot(tabpage, st, slot, bufnr)
   remember_bottom_height(tabpage)
-  local was_visible = visible_bottom_slot(tabpage) == slot
+  local win = bottom_window(tabpage)
+  local was_visible = win and vim.api.nvim_win_get_buf(win) == bufnr
   st.terminals[slot] = nil
   remove_from_history(tabpage, slot)
 
@@ -739,32 +751,40 @@ function M.on_bottom_terminal_exit(tabpage, slot, bufnr)
   end
 
   if was_visible then
-    local target = st.last_terminal_slot or first_existing_slot(tabpage)
+    local target = get_terminal(st.last_terminal_slot, tabpage)
     if target then
-      local current_tab = workspace.current_tab()
-      local switch_back = current_tab ~= tabpage
-      if switch_back then
-        vim.api.nvim_set_current_tabpage(tabpage)
-      end
-      show_bottom_terminal(target, { normal_mode = false })
-      if switch_back and vim.api.nvim_tabpage_is_valid(current_tab) then
-        vim.api.nvim_set_current_tabpage(current_tab)
-      end
+      -- Replace the exited shell in place, without visiting a background tab.
+      vim.api.nvim_win_set_buf(win, target.bufnr)
+      if vim.api.nvim_get_current_win() == win then focus_mode(false) end
     else
-      local win = bottom_window(tabpage)
-      if win and vim.api.nvim_win_is_valid(win) then
-        pcall(vim.api.nvim_win_close, win, false)
-      end
+      pcall(vim.api.nvim_win_close, win, false)
       if st.bottom_win == win then
         st.bottom_win = nil
       end
     end
   end
 
+end
+
+function M.on_bottom_terminal_exit(bufnr)
+  -- The original tab can be gone; remove each surviving reference before
+  -- wiping the shared buffer. Late callbacks must never create tab state.
+  local found = false
+  for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+    local st = workspace.find_state(tab)
+    if st then
+      for slot, term in pairs(st.terminals) do
+        if term.bufnr == bufnr then
+          found = true
+          remove_slot(tab, st, slot, bufnr)
+        end
+      end
+    end
+  end
+  if not found then return end
   if vim.api.nvim_buf_is_valid(bufnr) then
     pcall(vim.api.nvim_buf_delete, bufnr, { force = true })
   end
-
   vim.cmd.redrawstatus()
 end
 
@@ -809,19 +829,20 @@ end
 
 function M.open_agent(opts)
   opts = opts or {}
-  open_agent_terminal({
+  return open_agent_terminal({
     normal_mode = opts.normal_mode ~= false,
     win = opts.win,
   })
 end
 
 function M.started_agent()
-  local term = state().agent_term
+  local st = workspace.find_state()
+  local term = st and st.agent_term
   if not term or not term.bufnr or not vim.api.nvim_buf_is_valid(term.bufnr) then
     return nil
   end
 
-  if not agent_is_running(term) then
+  if not job_running(term.job_id) then
     return nil
   end
 
@@ -861,19 +882,24 @@ local function context_from_terminal(bufnr)
   return ctx
 end
 
+local function preferred_terminal()
+  local st = workspace.find_state()
+  return M.started_agent() or (st and st.terminals[st.last_terminal_slot])
+end
+
 function M.prompt_context()
   if vim.bo.buftype == "terminal" then return context_from_terminal(vim.api.nvim_get_current_buf()) end
   local ctx = workspace.context_for_path(vim.api.nvim_buf_get_name(0)) or workspace.last_prompt_context()
   if ctx then return ctx end
-  local term = M.started_agent() or state().terminals[state().last_terminal_slot]
+  local term = preferred_terminal()
   if term and term.bufnr and vim.api.nvim_buf_is_valid(term.bufnr) then return context_from_terminal(term.bufnr) end
-  return workspace.new_prompt_context(workspace.current_cwd())
+  -- A new agent will allocate its own context once it has a terminal job.
 end
 
 function M.focus_prompt_context(ctx)
   local buf, job = ctx.terminal_bufnr, ctx.job_id
   if not buf or not vim.api.nvim_buf_is_valid(buf) or vim.b[buf].terminal_job_id ~= job
-    or not job or vim.fn.jobwait({ job }, 0)[1] ~= -1 then return false end
+    or not job_running(job) then return false end
   for slot, term in pairs(state().terminals) do
     if term.bufnr == buf then M.goto_slot(slot); return true end
   end
@@ -889,24 +915,17 @@ function M.focus_prompt_context(ctx)
   return true
 end
 
--- Only an Enter in the same live terminal can complete a queued QQ paste.
 function M.send_terminal_key(key)
   local tab, buf = workspace.current_tab(), vim.api.nvim_get_current_buf()
   local ctx = workspace.context_for_terminal(buf)
-  local queued = ctx and ctx.submission
-  if ctx then ctx.submission = nil end
   local chan = vim.b[buf].terminal_job_id
   local ok, err = pcall(vim.api.nvim_chan_send, chan or -1, key)
+  if ctx then
+    workspace.finish_submission(ctx, tab, chan, ok and key == "\r" and job_running(chan))
+  end
   if not ok then
     vim.notify("Не удалось передать клавишу в терминал: " .. tostring(err), vim.log.levels.ERROR)
     return false
-  end
-  if key == "\r" and queued and queued.tab == tab and queued.job_id == chan
-    and ctx.job_id == chan and vim.fn.jobwait({ chan }, 0)[1] == -1
-    and ctx.path == queued.draft_path and vim.api.nvim_buf_is_valid(queued.bufnr)
-    and vim.api.nvim_buf_get_name(queued.bufnr) == queued.path
-    and table.concat(vim.api.nvim_buf_get_lines(queued.bufnr, 0, -1, false), "\n") == queued.text then
-    workspace.mark_prompt_sent(queued.path, ctx)
   end
   return true
 end
@@ -915,7 +934,7 @@ function M.paste_into_agent(text, prompt)
   local ctx = prompt and workspace.prompt_contexts[prompt.context_id]
   if not ctx then return false end
   if not ctx.terminal_bufnr then
-    local term = M.started_agent() or state().terminals[state().last_terminal_slot]
+    local term = preferred_terminal()
     if term and term.bufnr and vim.api.nvim_buf_is_valid(term.bufnr) then
       workspace.bind_prompt_context(ctx, term.bufnr, vim.b[term.bufnr].terminal_job_id)
       M.attach_prompt_keys(term.bufnr)
@@ -926,23 +945,13 @@ function M.paste_into_agent(text, prompt)
     return false
   end
 
-  local tab = workspace.current_tab()
-  ctx.submission = nil
-  local chan, buf = ctx.job_id, ctx.terminal_bufnr
-  if not paste(text, { job_id = chan }) then return false end
-  if ctx.path == prompt.path then
-    ctx.submission = {
-      path = prompt.path, draft_path = ctx.path, bufnr = prompt.bufnr, text = text,
-      tab = tab, job_id = chan,
-    }
+  local payload = "\27[200~" .. text .. "\27[201~"
+  local ok, err = pcall(vim.api.nvim_chan_send, ctx.job_id, payload)
+  workspace.record_paste(ctx, prompt, text, ok)
+  if not ok then
+    vim.notify("Не удалось передать промпт: " .. tostring(err), vim.log.levels.ERROR)
   end
-  vim.schedule(function()
-    if workspace.current_tab() ~= tab or workspace.context_for_terminal(buf) ~= ctx
-      or ctx.job_id ~= chan or vim.api.nvim_get_current_buf() ~= buf
-      or vim.fn.jobwait({ chan }, 0)[1] ~= -1 then return end
-    vim.cmd.startinsert()
-  end)
-  return true
+  return ok
 end
 
 function M.on_term_open()

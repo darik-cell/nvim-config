@@ -39,25 +39,30 @@ end
 
 local locked_lazy_commit = lazy_commit()
 local lazy_runtime = vim.fs.joinpath(lazypath, "lua", "lazy", "init.lua")
-if not vim.uv.fs_stat(lazypath) then
-  vim.fn.mkdir(vim.fs.dirname(lazypath), "p")
-  command({ "git", "clone", "--filter=blob:none", "--no-checkout", lazy_url, lazypath }, "Cannot clone lazy.nvim")
-end
+local verifying = vim.g.configs_verify == true
+if verifying then
+  assert(vim.uv.fs_stat(lazy_runtime), "Missing lazy.nvim runtime: " .. lazy_runtime)
+else
+  if not vim.uv.fs_stat(lazypath) then
+    vim.fn.mkdir(vim.fs.dirname(lazypath), "p")
+    command({ "git", "clone", "--filter=blob:none", "--no-checkout", lazy_url, lazypath }, "Cannot clone lazy.nvim")
+  end
 
-local has_commit = vim.system({ "git", "-C", lazypath, "cat-file", "-e", locked_lazy_commit .. "^{commit}" }):wait()
-if has_commit.code ~= 0 then
-  command(
-    { "git", "-C", lazypath, "fetch", "--filter=blob:none", "--depth=1", "origin", locked_lazy_commit },
-    ("Cannot fetch locked lazy.nvim commit %s"):format(locked_lazy_commit)
-  )
-end
+  local has_commit = vim.system({ "git", "-C", lazypath, "cat-file", "-e", locked_lazy_commit .. "^{commit}" }):wait()
+  if has_commit.code ~= 0 then
+    command(
+      { "git", "-C", lazypath, "fetch", "--filter=blob:none", "--depth=1", "origin", locked_lazy_commit },
+      ("Cannot fetch locked lazy.nvim commit %s"):format(locked_lazy_commit)
+    )
+  end
 
-local current_lazy_commit = command({ "git", "-C", lazypath, "rev-parse", "HEAD" }, "Cannot inspect lazy.nvim")
-if current_lazy_commit ~= locked_lazy_commit or not vim.uv.fs_stat(lazy_runtime) then
-  command(
-    { "git", "-C", lazypath, "checkout", "--detach", locked_lazy_commit },
-    ("Cannot checkout locked lazy.nvim commit %s"):format(locked_lazy_commit)
-  )
+  local current_lazy_commit = command({ "git", "-C", lazypath, "rev-parse", "HEAD" }, "Cannot inspect lazy.nvim")
+  if current_lazy_commit ~= locked_lazy_commit or not vim.uv.fs_stat(lazy_runtime) then
+    command(
+      { "git", "-C", lazypath, "checkout", "--detach", locked_lazy_commit },
+      ("Cannot checkout locked lazy.nvim commit %s"):format(locked_lazy_commit)
+    )
+  end
 end
 
 local verified_lazy_commit = command({ "git", "-C", lazypath, "rev-parse", "HEAD" }, "Cannot verify lazy.nvim")
@@ -72,6 +77,7 @@ require("lazy").setup("plugins", {
     lazy = false,
   },
   install = {
+    missing = not verifying,
     colorscheme = { "darcula-dark" },
   },
   checker = {
@@ -87,4 +93,9 @@ require("config.attention").setup()
 require("config.keymaps")
 require("config.autocmds")
 require("config.recovery").setup()
-require("pi-fold").setup()
+-- config.pi_copy owns <leader>cp even when Pi runs inside a shell.
+require("pi-fold").setup({ map_copy = false })
+
+if verifying then
+  vim.g.configs_init_complete = true
+end

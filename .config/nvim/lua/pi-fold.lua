@@ -24,13 +24,13 @@ Keys (terminal-NORMAL mode, i.e. after Ctrl-\ Ctrl-N):
                                → /zbox T I close   (box folds back to its row,
                                  group and turn stay open)
           any other line inside an open turn → /zturn T close
-    <leader>cp  copy the innermost Pi code/reply frame under the cursor.
+    <leader>cp  unless map_copy = false, copy the innermost Pi code/reply frame.
                 This uses the source text from Pi, not wrapped terminal rows.
 
 pi reprints the whole transcript on each toggle, so the cursor line number
 shifts with the content — the marks are re-parsed from the buffer on every
-key press, and every command names its target and direction, so a stale
-buffer can only repeat an idempotent request, never toggle by accident.
+key press. Commands name a target and direction, never toggle. The ordinals
+assume the visible history still matches the active Pi session.
 Explicit reprints are covered by a window-local frozen frame (sibling
 pi-fold-frame.lua). The cursor and target's screen row are restored underneath
 before revealing the result: zc from a compact bash row leaves the cursor on
@@ -50,185 +50,16 @@ Setup:  require("pi-fold").setup()
 Then run pi in a terminal: `:term pi` — mappings attach automatically to
 buffers whose job is pi (or any terminal buffer; see setup()).
 
-Caveat: commands are typed into pi's prompt, so use zo/zc while the prompt is
-empty (otherwise the command text lands in your draft).
+Caveat: use zo/zc only with Pi running and the prompt empty. Old markers
+in shell scrollback can still cause a command and Enter to be sent.
 
-All parsing below is byte-based, the way Lua works: multibyte glyphs are
-compared as whole literal strings (`s:sub(1, #p) == p`), never sliced with
-byte offsets into the middle of a UTF-8 sequence.
-
-Marker grammar (pi-tidy, icons on). Text after stripping the turn rail `│`:
-    ▸ took … / ▾ took … / ▸ running …    turn summary (column 0, no rail)
-    ▸ N calls … / ▾ N calls …            tool group header (member summary)
-     ├─󰆍 bash ✓ …                        member row of an OPEN box (its top)
-     │ 󰆍 bash ✓ ls …                     member row of a collapsed box
-     │   … (2+ spaces)                   body of the box opened above it
-     ├───…                               an always-shown box (edit/write)
-     ├─ 󰚩 model HH:MM …                  assistant reply frame (not a member)
+See pi-fold-parser.lua for the marker grammar and command selection.
 ]]
 
 local M = {}
-
--- ── byte-safe helpers ──────────────────────────────────────────────────────
-
-local function startswith(s, p)
-  return s:sub(1, #p) == p
-end
-
--- Drop stray control bytes (OSC/CSI leftovers), keep everything else.
-local function clean(line)
-  return (line:gsub("^%c+", ""))
-end
-
--- The turn rail is a single `│` glued to the row (pi-tidy's railRows).
-local RAIL = "│"
-
-local function strip_rail(s)
-  if startswith(s, RAIL) then
-    return s:sub(#RAIL + 1)
-  end
-  return s
-end
-
-local TURN_FOLDED = { "▸ took", "▸ running" }
-local TURN_OPEN = { "▾ took", "▾ running" }
-
-local function turn_marker(line)
-  for _, p in ipairs(TURN_FOLDED) do
-    if startswith(line, p) then
-      return "▸"
-    end
-  end
-  for _, p in ipairs(TURN_OPEN) do
-    if startswith(line, p) then
-      return "▾"
-    end
-  end
-  return nil
-end
-
--- NOTE: Lua patterns are byte-based and have NO alternation — `|` is a
--- literal char there, and multibyte glyphs must never go inside a `[...]`
--- class (it would match single bytes of them). Whole-glyph literals only.
-
--- `▸ 3 calls` / `▾ 3 calls` (a leading space is tolerated: the rail is glued
--- to the glyph; a hovered closed header widens ▸ to ▶).
-local function group_header(rest)
-  local n = rest:match("^▸ (%d+) calls?") or rest:match("^ ▸ (%d+) calls?")
-  if n then
-    return "▸", tonumber(n)
-  end
-  n = rest:match("^▾ (%d+) calls?") or rest:match("^ ▾ (%d+) calls?")
-  if n then
-    return "▾", tonumber(n)
-  end
-  n = rest:match("^▶ (%d+) calls?") or rest:match("^ ▶ (%d+) calls?")
-  if n then
-    return "▸", tonumber(n)
-  end
-  return nil
-end
-
-local STATUS = { ["✓"] = true, ["✗"] = true, ["⋯"] = true, ["⊘"] = true }
-
--- The first tokens of a member row: `[icon] name status`. Returns the tool
--- name, or nil when the row is something else (a `thinking` row, a nested
--- job row with its own ▸/▾ lead, a wrapped second row without a status …).
-local function member_row_name(row)
-  local t = {}
-  for tok in row:gmatch("%S+") do
-    t[#t + 1] = tok
-    if #t == 3 then
-      break
-    end
-  end
-  local name
-  if t[2] and STATUS[t[2]] then
-    name = t[1] -- `bash ✓ …` (icons off)
-  elseif t[3] and STATUS[t[3]] then
-    name = t[2] -- `󰆍 bash ✓ …` (icons on)
-  end
-  if name and name ~= "thinking" then
-    return name
-  end
-  return nil
-end
-
-local function compact_member(rest)
-  local row = rest:match("^ │ ([^ ].*)$")
-  if not row then
-    return false
-  end
-  return member_row_name(row) ~= nil
-end
-
--- An open member box's top row: the tick gutter ` ├─` glued to the row
--- (no space: `├─󰆍 bash …`). A space after the joint is a reply frame or a
--- custom entry box; a continuing `─` is an always-shown box's border.
--- (Prefix compares stay whole-glyph: Lua's sub() counts bytes, and one byte
--- of a multibyte glyph never equals the glyph.)
-local function tick_member_top(rest)
-  if not startswith(rest, " ├─") then
-    return false
-  end
-  local after = rest:sub(#" ├─" + 1)
-  return after ~= "" and not startswith(after, " ") and not startswith(after, "─")
-end
-
-local function is_body(rest)
-  -- ` │` + 2+ spaces: an open box's body, its nested rows, a thought body.
-  return rest:match("^ │  ") ~= nil
-end
-
---- One pass over the transcript lines. Every line gets:
----   kind = "turn" | "group" | "member" | "body" | "other"
----   turn = 1-based turn ordinal (0 before the first turn summary)
----   marker = "▸" | "▾" (turn/group lines)
----   before = members of this turn that precede the line
----   member = 1-based ordinal of the member this line belongs to
---- Group headers of folded groups count their whole membership; open groups
---- are counted member by member from their rows, so `before` stays correct
---- under any mixture of opened and closed groups.
-function M._analyze_lines(lines)
-  local meta = {}
-  local turn = 0
-  local members = 0
-  local current_member = nil -- ordinal of the member whose box body we are in
-
-  for ln, raw in ipairs(lines) do
-    local line = clean(raw)
-    local tm = turn_marker(line)
-    if tm then
-      turn = turn + 1
-      members = 0
-      current_member = nil
-      meta[ln] = { turn = turn, kind = "turn", marker = tm }
-    else
-      local rest = strip_rail(line)
-      local marker, n = group_header(rest)
-      if marker then
-        meta[ln] = { turn = turn, kind = "group", marker = marker, before = members }
-        current_member = nil
-        if marker == "▸" then
-          members = members + n
-        end
-      elseif tick_member_top(rest) then
-        members = members + 1
-        current_member = members
-        meta[ln] = { turn = turn, kind = "member", open = true, member = members }
-      elseif compact_member(rest) then
-        members = members + 1
-        current_member = members
-        meta[ln] = { turn = turn, kind = "member", open = false, member = members }
-      elseif is_body(rest) and current_member then
-        meta[ln] = { turn = turn, kind = "body", member = current_member }
-      else
-        meta[ln] = { turn = turn, kind = "other" }
-      end
-    end
-  end
-  return meta
-end
+local parser = require("pi-fold-parser")
+local clean, startswith = parser.clean, vim.startswith
+M._analyze_lines = parser.analyze
 
 local function analyze(buf)
   return M._analyze_lines(vim.api.nvim_buf_get_lines(buf, 0, -1, false))
@@ -711,7 +542,7 @@ end
 function M._keeper_is_pi(lines)
   for _, raw in ipairs(lines) do
     local line = clean(raw)
-    if turn_marker(line) or group_header(strip_rail(line)) or reply_header(line)
+    if parser.has_marker(line) or reply_header(line)
         or (line:find("escape interrupt", 1, true) and line:find("ctrl+c/ctrl+d", 1, true))
         or line:find("Pi can explain its own features and look up its docs", 1, true) then
       return true
@@ -1034,7 +865,9 @@ keeper_verify = function(buf)
   keeper_capture(buf, win) -- the restored view is the next pre-change state
 end
 
+local enable_copy_mapping = true
 local function map_copy(buf)
+  if not enable_copy_mapping then return end
   vim.keymap.set("n", "<leader>cp", M.copy_frame,
     { buffer = buf, silent = true, desc = "Pi: copy code block or reply" })
 end
@@ -1261,19 +1094,6 @@ end
 -- up inert callbacks (create_namespace() is idempotent per name)
 vim.on_key(keeper.on_key, keeper.ns)
 
---- First member ordinal of the group governing line `row` (the cursor's own
---- header, else the nearest group header above it in the same turn).
-local function group_start(meta, row)
-  local t = meta[row].turn
-  for ln = row, 1, -1 do
-    local m = meta[ln]
-    if m and m.turn == t and m.kind == "group" then
-      return (m.before or 0) + 1
-    end
-  end
-  return meta[row].member
-end
-
 chansend_pi = function(cmd)
   local chan = vim.b.terminal_job_id
   if not chan then
@@ -1286,62 +1106,10 @@ end
 function M.dispatch(mode) -- "open" | "close"
   local buf = vim.api.nvim_get_current_buf()
   local row = vim.api.nvim_win_get_cursor(0)[1]
-  local meta = analyze(buf)
-  local here = meta[row]
-  if not here or here.turn == 0 then
-    return
+  local cmd, spec = parser.command(analyze(buf), row, mode)
+  if cmd then
+    send_fold(buf, cmd, spec)
   end
-
-  if mode == "open" then
-    if here.kind == "turn" and here.marker == "▸" then
-      send_fold(buf, ("/zturn %d open"):format(here.turn), { turn = here.turn, kind = "turn", marker = "▾" })
-    elseif here.kind == "group" and here.marker == "▸" then
-      -- Open the group only: one row per call, no box output.
-      send_fold(buf, ("/zgroup %d %d open"):format(here.turn, here.before + 1),
-        { turn = here.turn, kind = "group", member = here.before + 1, marker = "▾" })
-    elseif here.kind == "member" and not here.open then
-      send_fold(buf, ("/zbox %d %d open"):format(here.turn, here.member),
-        { turn = here.turn, kind = "member", member = here.member, open = true })
-    end
-    -- ▾ turns, ▾ groups, open boxes and body lines: already open, no-op.
-    return
-  end
-
-  -- close: the nearest open fold at the cursor
-  if here.kind == "turn" then
-    if here.marker == "▾" then
-      send_fold(buf, ("/zturn %d close"):format(here.turn), { turn = here.turn, kind = "turn", marker = "▸" })
-    end
-    return
-  end
-  if here.kind == "group" then
-    if here.marker == "▾" then
-      send_fold(buf, ("/zgroup %d %d close"):format(here.turn, here.before + 1),
-        { turn = here.turn, kind = "group", member = here.before + 1, marker = "▸" })
-    else
-      -- A folded group inside an open turn: the turn is the nearest open fold.
-      send_fold(buf, ("/zturn %d close"):format(here.turn), { turn = here.turn, kind = "turn", marker = "▸" })
-    end
-    return
-  end
-  if here.kind == "member" then
-    if here.open then
-      send_fold(buf, ("/zbox %d %d close"):format(here.turn, here.member),
-        { turn = here.turn, kind = "member", member = here.member, open = false })
-    else
-      -- The box is already a row; its group is the nearest open fold.
-      send_fold(buf, ("/zgroup %d %d close"):format(here.turn, here.member),
-        { turn = here.turn, kind = "group", member = group_start(meta, row), marker = "▸" })
-    end
-    return
-  end
-  if here.kind == "body" then
-    send_fold(buf, ("/zbox %d %d close"):format(here.turn, here.member),
-      { turn = here.turn, kind = "member", member = here.member, open = false })
-    return
-  end
-  -- Reply text and anything else inside an open turn: fold the turn.
-  send_fold(buf, ("/zturn %d close"):format(here.turn), { turn = here.turn, kind = "turn", marker = "▸" })
 end
 
 local function is_pi_executable(path)
@@ -1425,7 +1193,7 @@ local function frame_end(lines, top, kind, joint, style)
     -- An unframed code rule can itself start at column zero. The line is only
     -- an unambiguous reply boundary if it has a corner.
     if bottom and startswith(line, "╰") then return nil end
-    if reply_frame_top(line) or turn_marker(line) then return nil end
+    if reply_frame_top(line) or parser.turn_marker(line) then return nil end
     if kind == "code" then
       local rule, closing_joint = code_rule(line)
       if closing_joint == joint and code_rule_only(rule) then return i end
@@ -1439,7 +1207,7 @@ end
 function M._copy_target(lines, row)
   for top = row, 1, -1 do
     local line = clean(lines[top]):gsub(" +$", "")
-    if top < row and ((startswith(line, "╰") and reply_frame_bottom(line)) or turn_marker(line)) then return nil end
+    if top < row and ((startswith(line, "╰") and reply_frame_bottom(line)) or parser.turn_marker(line)) then return nil end
     local rule, joint = code_rule(line)
     local lang = code_header(rule)
     local style = reply_frame_top(line)
@@ -1472,8 +1240,8 @@ end
 
 --- Attach zo/zc and code copy mappings to a terminal buffer (default: current).
 --- `force` skips the pi-job check — useful when pi runs inside a shell
---- (the terminal's job is /bin/bash, not pi); dispatch() is a no-op unless
---- the cursor line parses as a pi-tidy marker anyway.
+--- (the terminal's job is /bin/bash, not pi). This does not verify the
+--- foreground process or prompt contents before sending a command.
 function M.attach(buf, force)
   buf = buf or vim.api.nvim_get_current_buf()
   if not force and not job_is_pi(buf) then
@@ -1493,36 +1261,24 @@ end
 
 function M.setup(opts)
   opts = opts or {}
+  enable_copy_mapping = opts.map_copy ~= false
   -- pi may run directly as the terminal job (:term pi) or inside a shell
   -- opened there (:term, then `pi`). In the latter case the job is /bin/bash,
-  -- so by default we attach to every terminal buffer; dispatch() no-ops
-  -- unless the cursor sits on a pi-tidy marker line. Set { only_pi = true }
-  -- to attach only when the job itself is pi.
-  local only_pi = opts.only_pi == true
+  -- so by default we attach to every terminal buffer. Set { only_pi = true }
+  -- to check the job on both TermOpen and reattachment.
+  local function attach_terminal(buf)
+    if not vim.api.nvim_buf_is_valid(buf) or not vim.b[buf].terminal_job_id then return end
+    if not opts.only_pi or job_is_pi(buf) then M.attach(buf, true) end
+  end
   vim.api.nvim_create_autocmd("TermOpen", {
     group = vim.api.nvim_create_augroup("pi-fold", { clear = true }),
     callback = function(args)
-      vim.schedule(function()
-        if only_pi then
-          if job_is_pi(args.buf) then
-            M.attach(args.buf, true)
-          end
-        else
-          M.attach(args.buf, true)
-        end
-      end)
+      vim.schedule(function() attach_terminal(args.buf) end)
     end,
   })
   -- re-arm on :source/reload: attach to terminals that already exist (their
   -- old watchers were shut down at module load)
-  for _, b in ipairs(vim.api.nvim_list_bufs()) do
-    local ok, is_term = pcall(function()
-      return vim.b[b].terminal_job_id ~= nil
-    end)
-    if ok and is_term then
-      M.attach(b, true)
-    end
-  end
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do attach_terminal(buf) end
 end
 
 return M

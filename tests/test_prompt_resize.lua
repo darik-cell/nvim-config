@@ -2,7 +2,6 @@
 local root = vim.fs.dirname(vim.fs.dirname(debug.getinfo(1, 'S').source:sub(2)))
 vim.opt.runtimepath:prepend(root .. '/.config/nvim')
 package.path = root .. '/.config/nvim/lua/?.lua;' .. package.path
-package.loaded['mini.pairs'] = {}
 package.loaded['config.tree'] = {open_tree = function() end, copy_cursor_path = function() end}
 vim.opt.hidden, vim.opt.swapfile, vim.opt.shadafile = true, false, 'NONE'
 vim.g.mapleader = ' '

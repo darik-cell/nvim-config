@@ -1,5 +1,6 @@
 -- From the repository root: nvim --headless -u NONE -l tests/test_pi_fold_copy.lua
-vim.opt.rtp:prepend(vim.fn.getcwd() .. "/.config/nvim")
+local root = vim.fs.dirname(vim.fs.dirname(debug.getinfo(1, "S").source:sub(2)))
+vim.opt.rtp:prepend(root .. "/.config/nvim")
 local copy_target = require("pi-fold")._copy_target
 
 local lines = {

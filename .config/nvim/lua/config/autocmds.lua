@@ -11,17 +11,16 @@ end
 
 refresh_markdown_link_style()
 
+-- Run before recovery queues its snapshot. Resolve attention at call time so
+-- reloading the notification module does not change the order of cleanup.
 vim.api.nvim_create_autocmd("TabClosed", {
   group = group,
   callback = function()
-    for tab, st in pairs(workspace.state_by_tab) do
-      if not vim.api.nvim_tabpage_is_valid(tab) then
-        require("config.terminals").cleanup_tab(tab)
-        if st.scratch_bufnr and vim.api.nvim_buf_is_valid(st.scratch_bufnr) then
-          vim.api.nvim_buf_delete(st.scratch_bufnr, { force = true })
-        end
-        workspace.state_by_tab[tab] = nil
-      end
+    for _, tab in ipairs(workspace.closed_tabs()) do
+      require("config.attention").cleanup_tab(tab)
+      require("config.terminals").cleanup_tab(tab)
+      require("config.scratch").release(workspace.find_state(tab))
+      workspace.forget_tab(tab)
     end
   end,
 })
@@ -121,9 +120,7 @@ vim.api.nvim_create_autocmd({ "BufWinEnter", "WinEnter" }, {
 
 vim.api.nvim_create_autocmd("WinLeave", {
   group = group,
-  callback = function()
-    require("config.markdown").remember_terminal_mode()
-  end,
+  callback = require("config.prompts").remember_terminal_mode,
 })
 
 vim.api.nvim_create_autocmd({ "InsertLeave", "TextChanged", "FocusLost", "BufLeave" }, {
@@ -191,51 +188,10 @@ vim.api.nvim_create_autocmd("FileType", {
   end,
 })
 
-vim.api.nvim_create_autocmd("LspAttach", {
-  group = group,
-  callback = function(args)
-    local opts = { buffer = args.buf, silent = true }
-    vim.keymap.set("n", "gd", vim.lsp.buf.definition, opts)
-    vim.keymap.set("n", "gr", vim.lsp.buf.references, opts)
-    vim.keymap.set("n", "K", vim.lsp.buf.hover, opts)
-    vim.keymap.set("n", "<leader>rn", vim.lsp.buf.rename, opts)
-    vim.keymap.set("n", "<leader>ca", vim.lsp.buf.code_action, opts)
-  end,
-})
-
 vim.api.nvim_create_autocmd("TermOpen", {
   group = group,
   pattern = "term://*",
   callback = function()
     require("config.terminals").on_term_open()
-  end,
-})
-
-vim.api.nvim_create_autocmd("BufEnter", {
-  group = group,
-  callback = function()
-    if vim.bo.filetype ~= "neo-tree" then
-      return
-    end
-
-    vim.keymap.set("n", "<leader>m", function()
-      local manager = require("neo-tree.sources.manager")
-      local state = manager.get_state("filesystem")
-      markdown.open_tree_node_in_live_preview(state)
-    end, {
-      buffer = true,
-      silent = true,
-      desc = "Open selected markdown in live preview",
-    })
-
-    vim.keymap.set("n", "<leader>M", function()
-      local manager = require("neo-tree.sources.manager")
-      local state = manager.get_state("filesystem")
-      markdown.open_tree_node_in_mdview(state)
-    end, {
-      buffer = true,
-      silent = true,
-      desc = "Open selected markdown in mdview",
-    })
   end,
 })

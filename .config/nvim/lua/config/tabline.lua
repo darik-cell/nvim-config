@@ -17,6 +17,8 @@ function M.render()
       mark = "%#TabLineReady# ✓" .. hl
     elseif status == "question" then
       mark = "%#TabLineQuestion# ?" .. hl
+    elseif status == "error" then
+      mark = "%#DiagnosticError# !" .. hl
     end
     parts[#parts + 1] = ("%%%dT%s %s%s "):format(index, hl, label:gsub("%%", "%%%%"), mark)
   end

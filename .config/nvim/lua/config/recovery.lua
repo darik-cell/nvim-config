@@ -3,6 +3,8 @@ local M = {}
 local uv = vim.uv
 local api = vim.api
 local workspace = require("config.workspace")
+local terminals = require("config.terminals")
+local scratch = require("config.scratch")
 local context
 
 local function read(path)
@@ -19,7 +21,7 @@ local function process(pid)
   local name, rest = text:match("^%d+ %((.*)%) (.*)$")
   if not rest then return nil end
   local fields = vim.split(rest, " ", { trimempty = true })
-  return { name = name, state = fields[1], parent = tonumber(fields[2]), start = fields[20] }
+  return { name = name, state = fields[1], start = fields[20] }
 end
 
 local function identity()
@@ -92,40 +94,10 @@ local function atomic_write(path, value)
   if dirfd then uv.fs_fsync(dirfd); uv.fs_close(dirfd) end
 end
 
-local uuid = "%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x"
-
--- Read only filenames, never Codex conversations or authentication files.
-local function codex_sessions(root_pid, tree)
-  local ids, seen = {}, {}
-  local function visit(pid)
-    if seen[pid] then return end
-    seen[pid] = true
-    local proc = tree[pid]
-    if proc and proc.name:find("codex", 1, true) then
-      local scan = uv.fs_scandir("/proc/" .. pid .. "/fd")
-      if scan then
-        while true do
-          local fd = uv.fs_scandir_next(scan)
-          if not fd then break end
-          local path = uv.fs_readlink("/proc/" .. pid .. "/fd/" .. fd) or ""
-          local id = path:match("rollout%-.-(" .. uuid .. ")%.jsonl$")
-          if id then ids[id] = true end
-        end
-      end
-    end
-    for child, info in pairs(tree) do if info.parent == pid then visit(child) end end
-  end
-  if root_pid then visit(root_pid) end
-  local result = vim.tbl_keys(ids)
-  table.sort(result)
-  return result
-end
-
 function M.capture()
   local snapshot = { version = 1, owner = context.owner, saved_at = os.time(),
     cwd = vim.fn.getcwd(-1, -1), buffers = {}, tabs = {}, active_tab = vim.fn.tabpagenr(),
     prompt_contexts = workspace.snapshot_prompt_contexts() }
-  local tree = processes()
   local function buffer(buf)
     local key = tostring(buf)
     if snapshot.buffers[key] then return key end
@@ -135,20 +107,12 @@ function M.capture()
     if bt == "terminal" or vim.b[buf].session_terminal_history then
       item.kind = "terminal"
       item.lines = api.nvim_buf_get_lines(buf, 0, -1, false)
-      item.exact_resume_ids = {}
-      for id in table.concat(item.lines, "\n"):gmatch("codex%s+resume%s+(" .. uuid .. ")") do
-        if not vim.tbl_contains(item.exact_resume_ids, id) then item.exact_resume_ids[#item.exact_resume_ids + 1] = id end
-      end
-      if #item.exact_resume_ids == 0 then item.exact_resume_ids = vim.b[buf].session_exact_resume_ids or {} end
       item.role = vim.b[buf].nvim_alt_terminal_role
       item.slot = vim.b[buf].nvim_alt_terminal_slot
       item.prompt_context_id = (workspace.context_for_terminal(buf) or {}).id
       local job = vim.b[buf].terminal_job_id
       local ok, pid = pcall(vim.fn.jobpid, job or -1)
       item.cwd = ok and uv.fs_readlink("/proc/" .. pid .. "/cwd") or nil
-      item.resume_ids = codex_sessions(ok and pid or nil, tree)
-      -- Retain the captured command if the restored shell has not resumed it yet.
-      if #item.resume_ids == 0 then item.resume_ids = vim.b[buf].session_resume_ids or {} end
     elseif vim.b[buf].nvim_tab_scratch then
       item.kind = "scratch"
       item.lines = api.nvim_buf_get_lines(buf, 0, -1, false)
@@ -256,12 +220,6 @@ local function terminal_history(buf, item, fallback_cwd, tab)
   local lines = vim.deepcopy(item.lines or {})
   lines[#lines + 1] = ""
   lines[#lines + 1] = "── История терминала до сбоя; ниже — новая оболочка ──"
-  local ids = item.resume_ids or {}
-  for _, id in ipairs(item.exact_resume_ids or {}) do lines[#lines + 1] = "Сохранённая команда: codex resume " .. id end
-  for _, id in ipairs(ids) do lines[#lines + 1] = "Найденная сессия (кандидат): codex resume " .. id end
-  if item.role == "agent" or #ids > 0 then
-    lines[#lines + 1] = "Выбор сохранённого разговора: codex resume --all"
-  end
   assert(uv.fs_write(fd, table.concat(lines, "\n") .. "\n", 0))
   uv.fs_close(fd)
   context.histories[#context.histories + 1] = history
@@ -274,16 +232,9 @@ local function terminal_history(buf, item, fallback_cwd, tab)
     local cwd = item.cwd and vim.fn.isdirectory(item.cwd) == 1 and item.cwd or fallback_cwd
     if not cwd or vim.fn.isdirectory(cwd) ~= 1 then cwd = uv.cwd() end
     -- Old output is data supplied to cat, never shell commands. Only a new shell starts.
-    local job = require("config.terminals").restore_job(buf, tab, item,
+    local job = terminals.restore_job(buf, tab, item,
       { "/bin/sh", "-c", 'cat -- "$1"; exec "$2"', "nvim-recovery", history, vim.o.shell }, cwd)
     assert(job > 0, "Не удалось открыть восстановленный терминал")
-    vim.b[buf].session_resume_ids = ids
-    vim.b[buf].session_exact_resume_ids = item.exact_resume_ids or {}
-    vim.b[buf].nvim_alt_terminal_role = item.role
-    vim.b[buf].nvim_alt_terminal_slot = item.slot
-    vim.b[buf].nvim_alt_bottom_terminal = item.role == "shell"
-    vim.b[buf].nvim_alt_agent_terminal = item.role == "agent"
-    vim.b[buf].nvim_alt_terminal = item.role ~= nil
   end)
   -- Ensure the replacement snapshot includes the transcript before retiring backups.
   assert(vim.wait(3000, function()
@@ -308,6 +259,7 @@ function M.restore(entries)
       local snapshot, buffers = entry.data, {}
       workspace.restore_prompt_contexts(snapshot.prompt_contexts)
       local terminal_items, terminal_cwds, terminal_tabs = {}, {}, {}
+      local restored_tabs = {}
       for key, item in pairs(snapshot.buffers) do
         local buf
         if item.kind == "" and item.name ~= "" then
@@ -318,21 +270,18 @@ function M.restore(entries)
             buf = api.nvim_create_buf(true, false)
             vim.b[buf].session_original_path = item.name
           end
+        elseif item.kind == "scratch" then
+          buf = scratch.create()
         else
           buf = api.nvim_create_buf(item.listed == true, item.kind ~= "")
         end
         buffers[key] = buf
-        if item.kind == "scratch" then
-          vim.bo[buf].bufhidden = "hide"
-          vim.bo[buf].swapfile = false
-          vim.b[buf].nvim_tab_scratch = true
-        end
         if item.original_path then vim.b[buf].session_original_path = item.original_path end
         if item.kind == "terminal" then
           terminal_items[buf] = item
         elseif item.lines then
           api.nvim_buf_set_lines(buf, 0, -1, false, item.lines)
-          vim.bo[buf].filetype = item.filetype or ""
+          if item.kind ~= "scratch" then vim.bo[buf].filetype = item.filetype or "" end
           modified[buf] = item.modified == true
           vim.bo[buf].modified = false -- mark only after all window changes/autosaves finish
         elseif item.kind ~= "" then
@@ -347,19 +296,11 @@ function M.restore(entries)
         reuse = false
         local tab = api.nvim_get_current_tabpage()
         cd("tcd", tabdata.cwd)
-        local st = workspace.state(tab)
-        st.last_prompt_context = tabdata.last_prompt_context
-        st.scratch_bufnr = tabdata.scratch and buffers[tabdata.scratch] or nil
-        -- Migrate earlier snapshots whose prompt belonged to the whole tab.
-        if tabdata.prompt_path or tabdata.prompt_directory then
-          local ctx = workspace.new_prompt_context(tabdata.cwd, { path = tabdata.prompt_path,
-            directory = tabdata.prompt_directory, sequence = tabdata.prompt_sequence })
-          workspace.remember_prompt_context(ctx, tab)
-          if tabdata.agent then terminal_items[buffers[tabdata.agent]].prompt_context_id = ctx.id end
+        restored_tabs[tab] = tabdata
+        local legacy = workspace.restore_tab(tab, tabdata, buffers[tabdata.scratch])
+        if legacy and tabdata.agent then
+          terminal_items[buffers[tabdata.agent]].prompt_context_id = legacy.id
         end
-        st.bottom_terminal_height = tabdata.bottom_height or 14
-        st.last_terminal_slot = tabdata.last_slot
-        st.terminal_history = tabdata.terminal_history or {}
         for _, key in pairs(tabdata.slots or {}) do
           terminal_tabs[buffers[key]] = tab
           terminal_cwds[buffers[key]] = tabdata.cwd
@@ -391,17 +332,10 @@ function M.restore(entries)
           local win, data = leaf.win, leaf.data
           pcall(api.nvim_win_set_width, win, data.width)
           pcall(api.nvim_win_set_height, win, data.height)
-          api.nvim_win_call(win, function() cd("lcd", data.cwd); vim.fn.winrestview(data.view or {}) end)
-          local buf = api.nvim_win_get_buf(win)
-          local item = terminal_items[buf]
-          if item and item.role == "shell" and type(item.slot) == "number" then
-            st.terminals[item.slot] = { bufnr = buf }
-            st.bottom_win = win
-            vim.w[win].nvim_alt_bottom_window = true
-          elseif item and item.role == "agent" then
-            st.agent_term = { bufnr = buf }
-            st.agent_win = win
-          elseif vim.bo[buf].buftype == "" then st.last_file_win = win end
+          api.nvim_win_call(win, function()
+            cd("lcd", data.cwd)
+            if data.view then vim.fn.winrestview(data.view) end
+          end)
         end
         if windows[tabdata.active_win] then api.nvim_set_current_win(windows[tabdata.active_win]) end
         if nr == snapshot.active_tab then selected_tab = tab end
@@ -410,10 +344,9 @@ function M.restore(entries)
         terminal_history(buf, item, terminal_cwds[buf] or snapshot.cwd, terminal_tabs[buf])
       end
       if selected_tab then api.nvim_set_current_tabpage(selected_tab) end
-      for _, tab in ipairs(api.nvim_list_tabpages()) do
-        local st = workspace.state(tab)
-        for _, term in pairs(st.terminals) do term.job_id = vim.b[term.bufnr].terminal_job_id end
-        if st.agent_term then st.agent_term.job_id = vim.b[st.agent_term.bufnr].terminal_job_id end
+      -- Jobs are live now, including terminals shared by multiple tabs.
+      for tab, saved in pairs(restored_tabs) do
+        terminals.restore_layout(tab, saved, buffers)
       end
     end
     for buf, value in pairs(modified) do vim.bo[buf].modified = value end
@@ -502,15 +435,6 @@ function M.setup(opts)
   end })
   api.nvim_create_user_command("SessionSave", M.save, { desc = "Save crash recovery snapshot now" })
   api.nvim_create_user_command("SessionRecover", M.offer, { desc = "Offer to merge crashed editor sessions" })
-  api.nvim_create_user_command("SessionResume", function()
-    local command = "codex resume --all"
-    if vim.bo.buftype ~= "terminal" then
-      vim.notify("Выполните SessionResume в восстановленном терминале", vim.log.levels.WARN)
-      return
-    end
-    api.nvim_chan_send(vim.b.terminal_job_id, command .. "\r")
-    vim.cmd.startinsert()
-  end, { desc = "Resume Codex in the recovered terminal" })
   local function start()
     if context.started then return end
     if opts.prompt ~= false then M.offer() end

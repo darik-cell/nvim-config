@@ -3,7 +3,6 @@
 local script = debug.getinfo(1, "S").source:sub(2)
 local config = vim.fs.dirname(vim.fs.dirname(vim.fn.fnamemodify(script, ":p")))
 package.path = config .. "/lua/?.lua;" .. package.path
-package.loaded["config.markdown"] = {}
 vim.opt.hidden = true
 vim.o.shell = "/bin/sh"
 
@@ -71,9 +70,35 @@ local ok, err = xpcall(function()
     stopped(agent)
     check(running(survivor), "closed another tab terminal")
     check(vim.api.nvim_buf_is_valid(survivor.bufnr), "deleted another tab buffer")
-    check(workspace.state_by_tab[tab] == nil, "closed tab state was recreated")
-    terminals.on_bottom_terminal_exit(tab, 1, visible.bufnr)
-    check(workspace.state_by_tab[tab] == nil, "late exit recreated closed tab state")
+    check(not workspace.find_state(tab), "closed tab state was recreated")
+    terminals.on_bottom_terminal_exit(visible.bufnr)
+    check(not workspace.last_prompt_context(tab) and not workspace.find_state(tab), "late exit recreated closed tab state")
+  end)
+
+  test("background shell exit replaces its slot without taking focus or starting insert", function()
+    local editor = vim.api.nvim_get_current_win()
+    local tab = new_tab()
+    terminals.new_terminal()
+    terminals.new_terminal()
+    local st = workspace.find_state(tab)
+    local fallback, exiting = st.terminals[1], st.terminals[2]
+    jobs[#jobs + 1] = fallback.job_id
+    jobs[#jobs + 1] = exiting.job_id
+    vim.api.nvim_set_current_win(editor)
+    local visited, inserted = false, false
+    local watcher = vim.api.nvim_create_autocmd("TabEnter", { callback = function() visited = true end })
+    local startinsert = vim.cmd.startinsert
+    vim.cmd.startinsert = function() inserted = true end
+    vim.fn.jobstop(exiting.job_id)
+    local done = vim.wait(4000, function() return not vim.api.nvim_buf_is_valid(exiting.bufnr) end, 10)
+    vim.wait(30) -- Drain deferred focus changes after the exit callback.
+    vim.cmd.startinsert = startinsert
+    vim.api.nvim_del_autocmd(watcher)
+    check(done and vim.api.nvim_win_get_buf(st.bottom_win) == fallback.bufnr, "previous slot not restored")
+    check(not visited and vim.api.nvim_get_current_win() == editor, "background exit changed focus")
+    check(not inserted, "late terminal callback started insert in the editor")
+    close_tab(tab)
+    stopped(fallback)
   end)
 
   test(":q hides a terminal while its tab remains open", function()
@@ -134,6 +159,24 @@ local ok, err = xpcall(function()
     stopped(term)
   end)
 
+  test("restored shared shell exits after its original owner closes", function()
+    local keeper = new_tab()
+    local owner = new_tab()
+    local term = spawn(owner, "shell", 1)
+    vim.api.nvim_set_current_tabpage(keeper)
+    vim.cmd.split()
+    vim.api.nvim_set_current_buf(term.bufnr)
+    terminals.restore_layout(keeper, { last_slot = 1 }, {})
+    local st = workspace.find_state(keeper)
+    check(st.terminals[1].job_id == term.job_id, "visible shared shell missing from restored layout")
+    close_tab(owner)
+    check(running(term), "shared shell stopped with its original owner")
+    vim.fn.jobstop(term.job_id)
+    check(vim.wait(4000, function() return st.terminals[1] == nil end, 10), "dead shared slot survived")
+    stopped(term)
+    close_tab(keeper)
+  end)
+
   test("stale buffers and exited jobs tolerate cleanup", function()
     local tab = new_tab()
     local exited = spawn(tab, "agent", nil, { "/bin/sh", "-c", "exit 0" })
@@ -173,7 +216,7 @@ local ok, err = xpcall(function()
       file:close()
       return stat:match("%) Z ") ~= nil
     end, 10), "foreground child survived closing the tab")
-    check(workspace.state_by_tab[tab] == nil, "ordinary terminal recreated tab state")
+    check(not workspace.find_state(tab), "ordinary terminal recreated tab state")
   end)
 end, debug.traceback)
 

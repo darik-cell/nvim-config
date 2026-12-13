@@ -2,33 +2,26 @@ local workspace = require("config.workspace")
 
 local M = {}
 local focused = true
-local notification_ids = {}
 local pid = vim.fn.getpid()
-local labels = { ready = "Ответ готов", question = "Дать разрешение" }
-local request_prefixes = {
-  "Approval requested: ",
-  "Codex wants to edit ",
-  "Approval requested by ",
-  "Plan mode prompt: ",
-  "Question: ",
-}
+local labels = { ready = "Ответ готов", question = "Pi ждёт ввода", error = "Ошибка Pi" }
+local kinds = { done = "ready", blocked = "question", error = "error" }
 
-local function notification_kind(message)
-  -- OSC 9 omits the event type, so recognize Codex's request display prefixes.
-  for _, prefix in ipairs(request_prefixes) do
-    if message:sub(1, #prefix) == prefix then
-      return "question"
-    end
+-- Pi's OSC 7501 reports state explicitly. Never decode or display the msg field.
+local function pi_status(sequence)
+  local payload = sequence:match("^\27%]7501;([^\7\27]+)")
+  if payload == "state=clear" then return "clear" end
+  if not payload then return end
+  local fields = ":" .. payload .. ":"
+  if fields:find(":app=pi:", 1, true) then
+    return fields:match(":state=(%a+):")
   end
-  -- Completion notifications contain a preview of the assistant's response.
-  -- "Agent turn complete" is only the fallback for an empty response.
-  return "ready"
 end
 
 local function owner(bufnr)
-  for tab, state in pairs(workspace.state_by_tab) do
-    if vim.api.nvim_tabpage_is_valid(tab) and state.agent_term and state.agent_term.bufnr == bufnr then
-      return tab
+  for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+    local state = workspace.find_state(tab)
+    if state and state.agent_term and state.agent_term.bufnr == bufnr then
+      return tab, state
     end
   end
 end
@@ -49,8 +42,8 @@ local function dismiss(tab)
   kitty("\27]99;i=" .. identifier(tab) .. ":p=close;\27\\")
 end
 
-local function notify(tab, kind)
-  local icon = kind == "ready" and "info" or "question"
+local function notify(tab, state, kind)
+  local icon = kind == "ready" and "info" or kind
   local sequence = ("\27]99;i=%s:a=focus,report:s=c2lsZW50:n=%s;%s\27\\")
     :format(identifier(tab), vim.base64.encode(icon), labels[kind])
   if kitty(sequence) then
@@ -59,14 +52,14 @@ local function notify(tab, kind)
 
   if vim.fn.executable("notify-send") == 1 then
     local args = { "notify-send", "--app-name=Terminal", "--icon=utilities-terminal", "--print-id" }
-    if notification_ids[tab] then
-      args[#args + 1] = "--replace-id=" .. notification_ids[tab]
+    if state.notification_id then
+      args[#args + 1] = "--replace-id=" .. state.notification_id
     end
     args[#args + 1] = labels[kind]
     vim.system(args, { text = true }, function(result)
       if result.code == 0 then
         vim.schedule(function()
-          notification_ids[tab] = tonumber(result.stdout)
+          if workspace.find_state(tab) == state then state.notification_id = tonumber(result.stdout) end
         end)
       end
     end)
@@ -74,35 +67,44 @@ local function notify(tab, kind)
 end
 
 function M.status(tab)
-  return workspace.state_by_tab[tab] and workspace.state_by_tab[tab].attention
+  local state = workspace.find_state(tab)
+  return state and state.attention
+end
+
+function M.cleanup_tab(tab)
+  local state = workspace.find_state(tab)
+  if state then
+    state.attention, state.notification_id = nil, nil
+    dismiss(tab)
+  end
 end
 
 function M.receive(bufnr, sequence)
   if not vim.api.nvim_buf_is_valid(bufnr) or not vim.b[bufnr].nvim_alt_agent_terminal then
     return
   end
-  local message = sequence:match("^\27%]9;(.*)")
-  if not message then
-    return
-  end
-  message = message:gsub("\27\\$", ""):gsub("\7$", "")
-  local tab = owner(bufnr)
-  if not tab then
-    return
-  end
-  local kind = notification_kind(message)
-  workspace.state(tab).attention = kind
+  local status = pi_status(sequence)
+  if not status then return end
+  local kind = kinds[status]
+  if not kind and status ~= "working" and status ~= "idle" and status ~= "clear" then return end
+  local tab, state = owner(bufnr)
+  if not tab or state.attention == kind then return end
+  state.attention = kind
   vim.cmd.redrawtabline()
-  notify(tab, kind)
+  if kind then
+    notify(tab, state, kind)
+  else
+    dismiss(tab)
+  end
 end
 
 function M.acknowledge(bufnr)
   if not focused then
     return
   end
-  local tab = owner(bufnr)
-  if tab and tab == vim.api.nvim_get_current_tabpage() and M.status(tab) then
-    workspace.state(tab).attention = nil
+  local tab, state = owner(bufnr)
+  if tab and tab == vim.api.nvim_get_current_tabpage() and state.attention then
+    state.attention = nil
     dismiss(tab)
     vim.cmd.redrawtabline()
   end
@@ -114,7 +116,7 @@ function M.activate(sequence)
   if tonumber(response_pid) ~= pid or not tab or not vim.api.nvim_tabpage_is_valid(tab) then
     return
   end
-  local state = workspace.state_by_tab[tab]
+  local state = workspace.find_state(tab)
   if not state or not state.agent_term or not vim.api.nvim_buf_is_valid(state.agent_term.bufnr) then
     return
   end
@@ -161,30 +163,18 @@ function M.setup()
   vim.api.nvim_create_autocmd({ "TermClose", "BufWipeout" }, {
     group = group,
     callback = function(ev)
-      local tab = owner(ev.buf)
+      local tab, state = owner(ev.buf)
       if tab then
-        workspace.state(tab).attention = nil
+        state.attention = nil
         dismiss(tab)
         vim.cmd.redrawtabline()
-      end
-    end,
-  })
-  vim.api.nvim_create_autocmd("TabClosed", {
-    group = group,
-    callback = function()
-      for tab, state in pairs(workspace.state_by_tab) do
-        if not vim.api.nvim_tabpage_is_valid(tab) then
-          state.attention = nil
-          notification_ids[tab] = nil
-          dismiss(tab)
-        end
       end
     end,
   })
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = group,
     callback = function()
-      for tab in pairs(workspace.state_by_tab) do
+      for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
         if M.status(tab) then
           dismiss(tab)
         end

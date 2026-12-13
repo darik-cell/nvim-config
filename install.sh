@@ -30,31 +30,8 @@ if [[ -z ${HOME:-} || ${HOME} == / ]]; then
 fi
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-target_home="$(realpath -m -- "${HOME}")"
-config_home="$(realpath -m -- "${XDG_CONFIG_HOME:-${HOME}/.config}")"
-data_home="$(realpath -m -- "${XDG_DATA_HOME:-${HOME}/.local/share}")"
-state_home="$(realpath -m -- "${XDG_STATE_HOME:-${HOME}/.local/state}")"
-cache_home="$(realpath -m -- "${XDG_CACHE_HOME:-${HOME}/.cache}")"
-local_root="$(realpath -m -- "${HOME}/.local")"
-local_bin="${local_root}/bin"
-local_opt="${local_root}/opt"
-
-for managed_root in "${config_home}" "${data_home}" "${state_home}" "${cache_home}" "${local_root}"; do
-  case "${managed_root}/" in
-    "${target_home}/"*) ;;
-    *)
-      printf 'ERROR: XDG path is outside HOME, refusing destructive install: %s\n' "${managed_root}" >&2
-      exit 1
-      ;;
-  esac
-done
-
 if [[ ! -d ${repo_root}/.git || ! -f ${repo_root}/.config/nvim/init.lua || ! -f ${repo_root}/.config/kitty/kitty.conf ]]; then
   printf 'ERROR: run from a complete Git checkout of this repository: %s\n' "${repo_root}" >&2
-  exit 1
-fi
-if [[ -n $(git -C "${repo_root}" status --porcelain=v1 --untracked-files=all) ]]; then
-  printf '%s\n' 'ERROR: repository has local changes; commit or resolve them before install.' >&2
   exit 1
 fi
 
@@ -100,17 +77,14 @@ need_command() {
 }
 need_command curl curl
 need_command git git
+need_command pgrep procps
 need_command tar tar
 need_command gzip gzip
 need_command xz xz-utils
-need_command unzip unzip
 need_command cc build-essential
-need_command make build-essential
 need_command rg ripgrep
-need_command fzf fzf
 need_command python3 python3
 need_command node nodejs
-need_command npm npm
 need_command fc-cache fontconfig
 need_command fc-match fontconfig
 need_command xdg-open xdg-utils
@@ -121,9 +95,6 @@ need_command wl-paste wl-clipboard
 need_command xclip xclip
 if [[ ! -r /etc/ssl/certs/ca-certificates.crt ]]; then
   missing_packages+=(ca-certificates)
-fi
-if command -v python3 >/dev/null 2>&1 && ! python3 -c 'import ensurepip, venv' >/dev/null 2>&1; then
-  missing_packages+=(python3-venv)
 fi
 if command -v node >/dev/null 2>&1; then
   node_major="$(node --version | sed -E 's/^v([0-9]+).*/\1/')"
@@ -141,53 +112,10 @@ if ((${#missing_packages[@]})); then
   exit 20
 fi
 
-delete_targets=(
-  "${config_home}/nvim"
-  "${config_home}/kitty"
-  "${data_home}/nvim"
-  "${state_home}/nvim"
-  "${cache_home}/nvim"
-  "${state_home}/kitty"
-  "${cache_home}/kitty"
-  "${data_home}/configs-mdview-venv"
-  "${data_home}/fonts/FiraCodeNerdFont"
-  "${local_root}/kitty.app"
-  "${local_opt}/nvim-${NVIM_VERSION}"
-  "${local_opt}/tree-sitter-${TREE_SITTER_VERSION}"
-  "${local_bin}/nvim"
-  "${local_bin}/kitty"
-  "${local_bin}/kitten"
-  "${local_bin}/tree-sitter"
-  "${local_bin}/mdview"
-  "${data_home}/applications/kitty.desktop"
-)
-
-for target in "${delete_targets[@]}"; do
-  target_parent="$(realpath -m -- "$(dirname -- "${target}")")"
-  case "${target_parent}/" in
-    "${target_home}/"*) ;;
-    *)
-      printf 'ERROR: managed parent resolves outside HOME: %s -> %s\n' \
-        "$(dirname -- "${target}")" "${target_parent}" >&2
-      exit 1
-      ;;
-  esac
-  case "${repo_root}/" in
-    "${target}/"*)
-      printf 'ERROR: repository is inside a path scheduled for deletion: %s\n' "${target}" >&2
-      exit 1
-      ;;
-  esac
-  case "${target}/" in
-    "${repo_root}/"*)
-      printf 'ERROR: a path scheduled for deletion is inside the repository: %s\n' "${target}" >&2
-      exit 1
-      ;;
-  esac
-done
-
-printf '%s\n' 'This is a clean reinstall. These exact paths will be removed:'
-printf '  %s\n' "${delete_targets[@]}"
+# Don't let application-specific overrides redirect bootstrap outside the plan.
+unset NVIM_APPNAME NVIM VIMINIT EXINIT VIM VIMRUNTIME NVIM_LOG_FILE KITTY_CONFIG_DIRECTORY
+switch=(python3 -IB "${repo_root}/scripts/install/switch.py" "${NVIM_VERSION}" "${TREE_SITTER_VERSION}")
+"${switch[@]}" --check
 if [[ ${check_only} == true ]]; then
   printf '%s\n' 'CHECK_OK: host and dependencies are ready. Nothing was removed.'
   exit 0
@@ -201,13 +129,9 @@ if [[ ${assume_yes} != true ]]; then
   fi
 fi
 
-temporary_dir="$(mktemp -d "${TMPDIR:-/tmp}/configs-bootstrap.XXXXXXXX")"
-cleanup() {
-  if [[ -n ${temporary_dir:-} && -d ${temporary_dir} ]]; then
-    rm -rf -- "${temporary_dir}"
-  fi
-}
-trap cleanup EXIT
+# Only disposable, private staging lives here; backups never do.
+temporary_dir="$(mktemp -d /tmp/configs-bootstrap.XXXXXXXX)"
+trap 'rm -rf -- "${temporary_dir}"' EXIT
 
 download() {
   local url=$1
@@ -238,50 +162,14 @@ tar -xJf "${kitty_archive}" -C "${kitty_stage}"
 gzip -dc "${tree_archive}" > "${tree_stage}/bin/tree-sitter"
 chmod 755 "${tree_stage}/bin/tree-sitter"
 tar -xJf "${font_archive}" -C "${font_stage}"
-"${nvim_stage}/bin/nvim" --version | head -n 1
-"${kitty_stage}/bin/kitty" --version
-"${tree_stage}/bin/tree-sitter" --version
+(
+  export HOME="${temporary_dir}"
+  unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME
+  "${nvim_stage}/bin/nvim" --version
+  "${kitty_stage}/bin/kitty" --version
+  "${tree_stage}/bin/tree-sitter" --version
+)
 
-for target in "${delete_targets[@]}"; do
-  rm -rf -- "${target}"
-done
-
-mkdir -p "${config_home}" "${data_home}" "${state_home}" "${cache_home}" \
-  "${local_bin}" "${local_opt}" "${data_home}/fonts" "${data_home}/applications"
-cp -a "${nvim_stage}" "${local_opt}/nvim-${NVIM_VERSION}"
-cp -a "${kitty_stage}" "${local_root}/kitty.app"
-cp -a "${tree_stage}" "${local_opt}/tree-sitter-${TREE_SITTER_VERSION}"
-cp -a "${font_stage}" "${data_home}/fonts/FiraCodeNerdFont"
-
-ln -s "${repo_root}/.config/nvim" "${config_home}/nvim"
-ln -s "${repo_root}/.config/kitty" "${config_home}/kitty"
-ln -s "${local_opt}/nvim-${NVIM_VERSION}/bin/nvim" "${local_bin}/nvim"
-ln -s "${local_root}/kitty.app/bin/kitty" "${local_bin}/kitty"
-ln -s "${local_root}/kitty.app/bin/kitten" "${local_bin}/kitten"
-ln -s "${local_opt}/tree-sitter-${TREE_SITTER_VERSION}/bin/tree-sitter" "${local_bin}/tree-sitter"
-
-if [[ -f ${local_root}/kitty.app/share/applications/kitty.desktop ]]; then
-  cp "${local_root}/kitty.app/share/applications/kitty.desktop" "${data_home}/applications/kitty.desktop"
-  sed -i \
-    -e "s|^Exec=kitty|Exec=${local_root}/kitty.app/bin/kitty|" \
-    -e "s|^TryExec=kitty|TryExec=${local_root}/kitty.app/bin/kitty|" \
-    -e "s|^Icon=kitty$|Icon=${local_root}/kitty.app/share/icons/hicolor/256x256/apps/kitty.png|" \
-    "${data_home}/applications/kitty.desktop"
-  desktop-file-validate "${data_home}/applications/kitty.desktop"
-  update-desktop-database "${data_home}/applications"
-fi
-fc-cache -f "${data_home}/fonts"
-
-python3 -m venv "${data_home}/configs-mdview-venv"
-"${data_home}/configs-mdview-venv/bin/python" -m pip install --disable-pip-version-check \
-  -r "${repo_root}/requirements/mdview.lock"
-printf '#!/bin/sh\nexec %q %q "$@"\n' \
-  "${data_home}/configs-mdview-venv/bin/python" "${repo_root}/bin/mdview" > "${local_bin}/mdview"
-chmod 755 "${local_bin}/mdview"
-
-export PATH="${local_bin}:${PATH}"
-"${local_bin}/nvim" --headless -i NONE '+Lazy! restore' '+qa'
-"${local_bin}/nvim" --headless -i NONE "+lua dofile([[${repo_root}/scripts/nvim/bootstrap.lua]])" '+qa'
-
-"${repo_root}/verify.sh"
+# Repeat all path/ownership/session checks under lock after the downloads.
+"${switch[@]}" "${temporary_dir}"
 printf '\nInstallation finished. Open a new login shell so ~/.local/bin is first in PATH.\n'

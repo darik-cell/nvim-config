@@ -1,4 +1,5 @@
-local markdown = require("config.markdown")
+local prompts = require("config.prompts")
+local scratch = require("config.scratch")
 local terminals = require("config.terminals")
 local tree = require("config.tree")
 local workspace = require("config.workspace")
@@ -39,25 +40,27 @@ map({ "n", "v" }, "л", function()
   return vim.v.count == 0 and "gk" or "k"
 end, { expr = true, silent = true })
 map("n", "Q", "gq")
-map("n", "QQ", markdown.send_prompt_buffer, { desc = "Send prompt buffer to agent terminal" })
-map("n", "ЙЙ", markdown.send_prompt_buffer, { desc = "Send prompt buffer to agent terminal" })
+for _, lhs in ipairs({ "QQ", "ЙЙ" }) do
+  map("n", lhs, prompts.send_prompt_buffer, { desc = "Send prompt buffer to agent terminal" })
+end
 map("n", "<leader>j", tree.open_tree, { desc = "Open floating tree" })
-map("n", "<leader>cp", tree.copy_cursor_path, { desc = "Copy absolute path" })
+require("config.pi_copy").setup()
 for _, lhs in ipairs({ "<leader>ga", "<leader>пф" }) do
   map("n", lhs, function() terminals.open_agent({ normal_mode = true }) end, { desc = "Open agent terminal" })
 end
 for _, lhs in ipairs({ "<C-w>w", "<C-ц>ц", "<C-w>ц", "<C-ц>w" }) do
-  map({ "n", "i", "t" }, lhs, markdown.cycle_agent_prompt, { desc = "Switch between agent and prompt" })
+  map({ "n", "i", "t" }, lhs, prompts.cycle_agent_prompt, { desc = "Switch between agent and prompt" })
 end
-map("n", "<leader>gp", markdown.open_scratch, { desc = "Open tab scratch buffer" })
-map("n", "<leader>пз", markdown.open_scratch, { desc = "Open tab scratch buffer" })
-map("n", "<leader>m", markdown.open_current_buffer_in_live_preview, { desc = "Open current Markdown or HTML in live preview" })
-map("n", "<leader>M", markdown.open_current_buffer_in_mdview, { desc = "Open current markdown in mdview" })
+for _, lhs in ipairs({ "<leader>gp", "<leader>пз" }) do
+  map("n", lhs, scratch.open, { desc = "Open tab scratch buffer" })
+end
+map("n", "<leader>m", require("config.preview").open_current_buffer, { desc = "Open current Markdown or HTML in live preview" })
 map("n", "<leader>tn", workspace.new_tab, { desc = "New tab" })
 map("n", "<leader>tq", "<cmd>tabclose<CR>", { desc = "Close tab" })
 map("n", "<leader>to", workspace.close_other_tabs, { desc = "Close other tabs" })
-map({ "n", "i", "t" }, "<C-g>", markdown.toggle_prompt, { desc = "Show or hide prompt draft" })
-map({ "n", "i", "t" }, "<C-п>", markdown.toggle_prompt, { desc = "Show or hide prompt draft" })
+for _, lhs in ipairs({ "<C-g>", "<C-п>" }) do
+  map({ "n", "i", "t" }, lhs, prompts.toggle_prompt, { desc = "Show or hide prompt draft" })
+end
 
 for _, lhs in ipairs({ "<C-`>", "<C-ё>" }) do
   map({ "n", "i", "v", "t" }, lhs, terminals.reopen_last, { desc = "Reopen last terminal" })

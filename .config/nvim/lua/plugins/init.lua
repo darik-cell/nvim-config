@@ -1,7 +1,12 @@
+local verifying = vim.g.configs_verify == true
+-- During installation only scripts/nvim/bootstrap.lua should install tools.
+local auto_install = not verifying and vim.g.configs_bootstrap ~= true
+
 return {
   {
     "MeanderingProgrammer/render-markdown.nvim",
-    ft = "markdown",
+    -- Let the plugin handle FileType. Lazy's replay runs Neovim 0.12's
+    -- Markdown undo_ftplugin twice and leaves E31 in v:errmsg.
     config = function(_, opts)
       require("config.markdown_table_borders").setup()
       require("render-markdown").setup(opts)
@@ -19,11 +24,6 @@ return {
       pipe_table = { cell = "padded", wrap = true, render_modes = { "i" } },
       anti_conceal = { enabled = true },
     },
-  },
-  {
-    "folke/lazydev.nvim",
-    ft = "lua",
-    opts = {},
   },
   {
     "xiantang/darcula-dark.nvim",
@@ -73,28 +73,6 @@ return {
     end,
   },
   {
-    "ibhagwan/fzf-lua",
-    dependencies = {
-      "nvim-tree/nvim-web-devicons",
-    },
-    opts = {
-      "default-title",
-      winopts = {
-        height = 0.95,
-        width = 0.95,
-        border = "rounded",
-        preview = {
-          border = "rounded",
-          layout = "flex",
-        },
-      },
-      oldfiles = {
-        cwd_only = true,
-      },
-      fzf_colors = true,
-    },
-  },
-  {
     "brianhuster/live-preview.nvim",
     cmd = "LivePreview",
     config = function()
@@ -134,19 +112,15 @@ return {
             position = "50%",
           },
           mappings = {
-            ["<leader>m"] = function(state)
-              require("config.markdown").open_tree_node_in_live_preview(state)
-            end,
-            ["<leader>M"] = function(state)
-              require("config.markdown").open_tree_node_in_mdview(state)
-            end,
+            ["<leader>m"] = require("config.preview").open_tree_node,
           },
         },
         filesystem = {
           bind_to_cwd = false,
           window = {
             mappings = {
-              ["<CR>"] = tree.open_selected,
+              -- Match Neo-tree's key exactly so the default cannot overwrite it.
+              ["<cr>"] = tree.open_selected,
               ["o"] = { tree.open_selected, nowait = true },
               ["z"] = "none",
               ["zz"] = function()
@@ -258,57 +232,24 @@ return {
   },
   {
     "nvim-treesitter/nvim-treesitter",
-    build = ":TSUpdate",
+    build = auto_install and ":TSUpdate" or nil,
     config = function()
-      local tooling = require("config.tooling")
-
       require("nvim-treesitter").setup({})
-      tooling.install_treesitter()
-    end,
-  },
-  {
-    "mason-org/mason.nvim",
-    config = function()
-      require("mason").setup()
-    end,
-  },
-  {
-    "mason-org/mason-lspconfig.nvim",
-    dependencies = {
-      "mason-org/mason.nvim",
-      "neovim/nvim-lspconfig",
-    },
-    config = function()
-      local tooling = require("config.tooling")
-
-      require("mason-lspconfig").setup({
-        ensure_installed = tooling.lsp_names(),
-        automatic_enable = false,
-      })
-    end,
-  },
-  {
-    "L3MON4D3/LuaSnip",
-    dependencies = {
-      "rafamadriz/friendly-snippets",
-    },
-    config = function()
-      require("luasnip.loaders.from_vscode").lazy_load()
+      if auto_install then require("config.tooling").install_treesitter() end
     end,
   },
   {
     "Saghen/blink.cmp",
     version = "*",
-    dependencies = {
-      "L3MON4D3/LuaSnip",
-    },
     opts = {
+      -- Avoid Blink's automatic native library download during verification.
+      fuzzy = verifying and { implementation = "lua" } or nil,
       keymap = {
         preset = "default",
         ["<C-j>"] = { "select_next", "fallback_to_mappings" },
         ["<C-k>"] = { "select_prev", "fallback_to_mappings" },
         ["<CR>"] = { "fallback" },
-        ["<Tab>"] = { "select_and_accept", "snippet_forward", "fallback" },
+        ["<Tab>"] = { "select_and_accept", "fallback" },
       },
       completion = {
         documentation = {
@@ -318,33 +259,12 @@ return {
           border = "rounded",
         },
       },
-      snippets = {
-        preset = "luasnip",
-      },
       sources = {
-        default = { "lsp", "path", "snippets", "buffer" },
+        default = { "path", "buffer" },
         per_filetype = {
           markdown = { inherit_defaults = true, "omni" },
         },
       },
     },
-  },
-  {
-    "neovim/nvim-lspconfig",
-    dependencies = {
-      "mason-org/mason-lspconfig.nvim",
-      "Saghen/blink.cmp",
-    },
-    config = function()
-      local capabilities = require("blink.cmp").get_lsp_capabilities()
-      local tooling = require("config.tooling")
-
-      for _, server in ipairs(tooling.lsp_names()) do
-        local config = tooling.lsp_config(server)
-        config.capabilities = capabilities
-        vim.lsp.config(server, config)
-        vim.lsp.enable(server)
-      end
-    end,
   },
 }

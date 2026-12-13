@@ -255,7 +255,37 @@ local function preferred_open_window()
   return fallback or current
 end
 
+-- Only hand known viewer formats to the desktop, never arbitrary executables.
+local external_formats = {}
+for ext in ([[
+  pdf djvu djv epub mobi fb2 rtf doc docx docm odt xls xlsx xlsm ods ppt pptx pptm odp
+  jpg jpeg jpe png gif webp avif heic heif bmp tif tiff ico svg svgz raw dng cr2 nef psd xcf
+  mp3 wav ogg oga opus flac m4a aac wma mid midi
+  mp4 m4v mkv mov avi webm mpg mpeg ogv flv wmv 3gp
+  zip rar 7z tar gz tgz bz2 tbz2 xz txz zst iso
+  ttf otf woff woff2
+]]):gmatch("%S+") do
+  external_formats[ext] = true
+end
+
+local function open_external(path)
+  local function failed()
+    vim.notify("Не удалось открыть «" .. vim.fs.basename(path) .. "». Проверь приложение по умолчанию.", vim.log.levels.WARN)
+  end
+  local ok, job = pcall(vim.fn.jobstart, { "xdg-open", path }, {
+    detach = true,
+    on_exit = function(_, code)
+      if code ~= 0 then failed() end
+    end,
+  })
+  if not ok or job <= 0 then failed() end
+end
+
 local function open_file_in_target(path)
+  if external_formats[vim.fn.fnamemodify(path, ":e"):lower()] then
+    return open_external(path)
+  end
+
   local escaped = vim.fn.fnameescape(path)
   local target = preferred_open_window()
 

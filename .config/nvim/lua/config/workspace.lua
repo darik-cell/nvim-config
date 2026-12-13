@@ -1,9 +1,9 @@
 local M = {
-  state_by_tab = {},
   prompt_contexts = {},
   terminal_contexts = {},
 }
 
+local state_by_tab = {}
 local editor_id = ("%d-%s"):format(vim.uv.os_getpid(), tostring(vim.uv.hrtime()))
 local context_number = 0
 
@@ -11,11 +11,15 @@ function M.current_tab()
   return vim.api.nvim_get_current_tabpage()
 end
 
+function M.find_state(tabpage)
+  return state_by_tab[tabpage or M.current_tab()]
+end
+
 function M.state(tabpage)
   tabpage = tabpage or M.current_tab()
-
-  if not M.state_by_tab[tabpage] then
-    M.state_by_tab[tabpage] = {
+  if not state_by_tab[tabpage] then
+    if not vim.api.nvim_tabpage_is_valid(tabpage) then return nil end
+    state_by_tab[tabpage] = {
       terminals = {},
       last_terminal_slot = nil,
       terminal_history = {},
@@ -27,7 +31,19 @@ function M.state(tabpage)
     }
   end
 
-  return M.state_by_tab[tabpage]
+  return state_by_tab[tabpage]
+end
+
+function M.closed_tabs()
+  local tabs = {}
+  for tab in pairs(state_by_tab) do
+    if not vim.api.nvim_tabpage_is_valid(tab) then tabs[#tabs + 1] = tab end
+  end
+  return tabs
+end
+
+function M.forget_tab(tabpage)
+  state_by_tab[tabpage] = nil
 end
 
 function M.current_cwd(tabpage)
@@ -99,7 +115,8 @@ function M.remember_prompt_context(ctx, tabpage)
 end
 
 function M.last_prompt_context(tabpage)
-  return M.prompt_contexts[M.state(tabpage).last_prompt_context]
+  local st = M.find_state(tabpage)
+  return st and M.prompt_contexts[st.last_prompt_context]
 end
 
 function M.context_for_path(path)
@@ -121,6 +138,20 @@ function M.restore_prompt_contexts(contexts)
   for id, saved in pairs(contexts or {}) do
     saved.id = id
     M.new_prompt_context(saved.cwd, saved)
+  end
+end
+
+-- Earlier v1 snapshots stored one draft directly on the tab.
+function M.restore_tab(tab, saved, scratch_bufnr)
+  local st = M.state(tab)
+  st.scratch_bufnr = scratch_bufnr
+  st.last_prompt_context = saved.last_prompt_context
+  if saved.prompt_path or saved.prompt_directory then
+    local ctx = M.new_prompt_context(saved.cwd, {
+      path = saved.prompt_path, directory = saved.prompt_directory, sequence = saved.prompt_sequence,
+    })
+    M.remember_prompt_context(ctx, tab)
+    return ctx
   end
 end
 
@@ -168,6 +199,27 @@ end
 function M.mark_prompt_sent(path, ctx)
   if ctx.path == vim.fn.fnamemodify(path, ":p") then
     ctx.path, ctx.submission = nil, nil
+  end
+end
+
+function M.record_paste(ctx, prompt, text, ok)
+  ctx.submission = nil
+  if ok and ctx.path == prompt.path then
+    ctx.submission = {
+      path = prompt.path, bufnr = prompt.bufnr, text = text,
+      tab = M.current_tab(), job_id = ctx.job_id,
+    }
+  end
+end
+
+function M.finish_submission(ctx, tab, job, confirmed)
+  local queued = ctx.submission
+  ctx.submission = nil
+  if confirmed and queued and queued.tab == tab and queued.job_id == job and ctx.job_id == job
+    and ctx.path == queued.path and vim.api.nvim_buf_is_loaded(queued.bufnr)
+    and vim.api.nvim_buf_get_name(queued.bufnr) == queued.path
+    and table.concat(vim.api.nvim_buf_get_lines(queued.bufnr, 0, -1, false), "\n") == queued.text then
+    M.mark_prompt_sent(queued.path, ctx)
   end
 end
 

@@ -2,7 +2,6 @@
 local root = vim.fs.dirname(vim.fs.dirname(debug.getinfo(1, 'S').source:sub(2)))
 vim.opt.runtimepath:prepend(root .. '/.config/nvim')
 package.path = root .. '/.config/nvim/lua/?.lua;' .. package.path
-package.loaded['mini.pairs'] = {}
 package.loaded['config.tree'] = { open_tree = function() end, copy_cursor_path = function() end }
 vim.opt.hidden, vim.opt.swapfile, vim.opt.shadafile = true, false, 'NONE'
 vim.opt.shell = '/bin/sh'
@@ -10,7 +9,7 @@ vim.g.mapleader = ' '
 require('config.keymaps')
 require('config.autocmds')
 local workspace = require('config.workspace')
-local markdown = require('config.markdown')
+local prompts = require('config.prompts')
 local dirs, checks, job = {}, 0
 local function check(ok, message) assert(ok, message); checks = checks + 1 end
 local co
@@ -75,7 +74,7 @@ co = coroutine.create(function()
   same_view(term_win, native_latest, 'native focus scroll')
   -- Move source view synchronously before the scheduled restoration runs.
   local old_view = move(term_win, 45)
-  markdown.toggle_prompt()
+  prompts.toggle_prompt()
   local prompt_after_direct_open = vim.api.nvim_get_current_win()
   vim.api.nvim_win_call(term_win, function()
     vim.api.nvim_win_set_cursor(term_win, {75, 0})
@@ -95,7 +94,7 @@ co = coroutine.create(function()
   vim.cmd.stopinsert(); pause(); move(term_win, 55)
   key('<C-g>')
   local other_tab
-  markdown.toggle_prompt()
+  prompts.toggle_prompt()
   vim.cmd.tabnew(); other_tab = vim.api.nvim_get_current_tabpage()
   pause()
   check(vim.api.nvim_get_current_tabpage() == other_tab, 'deferred restore stole tab focus')

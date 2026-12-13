@@ -18,6 +18,8 @@ vim.opt.timeoutlen = 375
 vim.opt.confirm = true
 vim.opt.hidden = true
 vim.opt.laststatus = 3
+vim.opt.showmode = false
+vim.opt.cmdheight = 0
 vim.opt.showtabline = 2
 vim.opt.completeopt = { "menu", "menuone", "noselect" }
 

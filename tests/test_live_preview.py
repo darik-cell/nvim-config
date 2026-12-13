@@ -179,12 +179,11 @@ file:close()
     def test_tree_and_buffer_actions_open_selected_html_and_markdown(self):
         document = self.notes / "Страница ?#.html"
         document.write_text("<!doctype html><html><body>Selected HTML</body></html>")
-        self.editor_lua('vim.opt.runtimepath:append(' + json.dumps(str(PLUGIN.parent / "mini.pairs")) + '); return true')
         for path in (document, self.second):
             with self.subTest(path=path):
                 opened = self.editor_lua(
                     'local node = {type="file", path=' + json.dumps(str(path), ensure_ascii=False) + '}; '
-                    'require("config.markdown").open_tree_node_in_live_preview('
+                    'require("config.preview").open_tree_node('
                     '{tree={get_node=function() return node end}}); return _G.preview_test_url'
                 )
                 self.assertEqual(unquote(urlsplit(opened).path), str(path))
@@ -193,7 +192,7 @@ file:close()
         opened = self.editor_lua(
             'local buffer = vim.fn.bufadd(' + json.dumps(str(document), ensure_ascii=False) + '); '
             'vim.fn.bufload(buffer); vim.api.nvim_set_current_buf(buffer); '
-            'require("config.markdown").open_current_buffer_in_live_preview(); return _G.preview_test_url'
+            'require("config.preview").open_current_buffer(); return _G.preview_test_url'
         )
         self.assertEqual(unquote(urlsplit(opened).path), str(document))
 
