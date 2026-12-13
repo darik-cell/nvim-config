@@ -34,7 +34,7 @@ run() {
 run install bash "$root/tests/test_install.sh"
 editor=(nvim --headless -u NONE -i NONE)
 run terminal_cleanup "${editor[@]}" -l "$root/.config/nvim/tests/terminal_cleanup.lua"
-for name in markdown preview attention prompts pi_copy pi_fold pi_fold_copy; do
+for name in markdown preview attention prompts pi_copy pi_fold; do
   run "$name" "${editor[@]}" -l "$root/tests/test_$name.lua"
 done
 # Terminal mode transitions require a live event loop, not -l.

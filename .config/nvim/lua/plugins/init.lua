@@ -135,6 +135,7 @@ return {
               ["я<cr>"] = function()
                 tree.scroll("z<CR>")
               end,
+              ["Р"] = "toggle_hidden", -- Russian layout for the built-in H
               ["x"] = "close_node",
               ["ч"] = "close_node",
               ["X"] = "cut_to_clipboard",
@@ -163,7 +164,8 @@ return {
             enabled = true,
           },
           filtered_items = {
-            hide_dotfiles = false,
+            visible = true, -- Start with dotfiles shown; Neo-tree's H toggles them.
+            hide_dotfiles = true,
             hide_gitignored = false,
           },
         },

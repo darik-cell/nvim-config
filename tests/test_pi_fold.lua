@@ -92,7 +92,7 @@ end
 
 local function copy_or_path() end -- stand in for the global mapping without loading config.pi_copy
 vim.keymap.set("n", "<leader>cp", copy_or_path)
-fold.setup({ only_pi = true, map_copy = false })
+fold.setup({ only_pi = true })
 local direct, shell = api.nvim_get_current_buf(), api.nvim_create_buf(false, true)
 open(direct, 701)
 eq(mapped("<leader>cp"), copy_or_path)
@@ -103,8 +103,9 @@ eq(mapped("zo"), nil)
 -- Reattaching existing terminals must honor the same opt-in restriction.
 fold.setup({ only_pi = true })
 eq(mapped("zo"), nil)
-api.nvim_buf_call(direct, function() eq(mapped("<leader>cp"), fold.copy_frame) end)
 fold.setup()
+api.nvim_buf_call(direct, function() eq(mapped("<leader>cp"), copy_or_path) end)
+eq(mapped("<leader>cp"), copy_or_path)
 assert(mapped("zo")) -- default still supports Pi launched from a shell
 open(api.nvim_create_buf(false, true), 703)
 load(history)

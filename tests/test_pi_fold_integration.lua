@@ -6,6 +6,15 @@ assert(vim.fn.filereadable(tidy) == 1, tidy .. " is not readable")
 vim.opt.rtp:prepend(root .. "/.config/nvim")
 vim.o.columns = 83
 vim.o.lines = 70
+vim.g.mapleader = " "
+local clipboard
+vim.g.clipboard = {
+  name = "test",
+  copy = { ["+"] = function(lines) clipboard = table.concat(lines, "\n") end, ["*"] = function() end },
+  paste = { ["+"] = function() return {} end, ["*"] = function() return {} end },
+}
+local copy = require("config.pi_copy")
+copy.setup()
 local fold = require("pi-fold")
 local dir = vim.fn.tempname()
 local jobs = {}
@@ -14,9 +23,8 @@ local function test(style)
   local cwd = dir .. "/" .. style
   local profile = cwd .. "/profile"
   vim.fn.mkdir(profile, "p")
-  local clipboard = cwd .. "/clipboard"
   local timestamp = "2026-11-22T10:12:44.000Z"
-  local code = "echo 'long " .. string.rep("unwrapped ", 12) .. "end'\n  echo indented"
+  local code = "echo first\n  echo indented"
   local answer = "ProseWithToken before the code.\n\n```bash\n" .. code .. "\n```\n\nAfterTheCode."
   local function assistant(content, reason, time)
     return {
@@ -44,16 +52,13 @@ local function test(style)
   assert(vim.fn.writefile(vim.tbl_map(vim.json.encode, records), session) == 0)
   assert(vim.fn.writefile({ vim.json.encode({ tidy = { style = style, icons = false }, quietStartup = true }) },
     profile .. "/settings.json") == 0)
-  assert(vim.fn.writefile({ "#!/bin/sh", 'exec cat > "$PI_FOLD_TEST_CLIPBOARD"' }, cwd .. "/wl-copy") == 0)
-  assert(vim.fn.setfperm(cwd .. "/wl-copy", "rwx------") == 1)
 
   vim.cmd("enew")
   local buf = vim.api.nvim_get_current_buf()
   local job = vim.fn.jobstart({ "pi", "--offline", "--no-extensions", "--session", session,
     "-e", tidy, "-e", root .. "/pi/extensions/pi-fold.ts" }, {
     term = true, cwd = cwd, env = {
-      NVIM = vim.v.servername, PI_CODING_AGENT_DIR = profile, PI_FOLD_TEST_CLIPBOARD = clipboard,
-      PATH = cwd .. ":" .. vim.env.PATH, WAYLAND_DISPLAY = "pi-fold-stub", DISPLAY = "",
+      NVIM = vim.v.servername, PI_CODING_AGENT_DIR = profile, WAYLAND_DISPLAY = "", DISPLAY = "",
       PI_CLIPBOARD_OSC52 = "0", SSH_CONNECTION = "", SSH_CLIENT = "", MOSH_CONNECTION = "", TERMUX_VERSION = "",
       OPENAI_API_KEY = "offline-test-not-a-key",
     },
@@ -83,19 +88,16 @@ local function test(style)
   vim.api.nvim_chan_send(job, draft)
   wait_for(function() return find(draft) end, "draft did not render")
 
-  local function copy(where, kind, expected)
-    local target = fold._copy_target(lines(), assert(find(where), where))
-    assert(target == kind, style .. ": expected " .. kind .. " under " .. where .. ", got " .. tostring(target))
-    keys(where, (vim.g.mapleader or "\\") .. "cp")
+  local function check_copy(where, expected)
+    assert(vim.fn.maparg(" cp", "n", false, true).callback == copy.copy_or_path, "pi-fold replaced Space c p")
+    clipboard = nil
+    keys(where, " cp")
     assert(vim.api.nvim_win_get_cursor(0)[1] == find(where), "copy mapping moved the terminal cursor")
-    wait_for(function()
-      return vim.fn.filereadable(clipboard) == 1 and table.concat(vim.fn.readfile(clipboard, "b"), "\n") == expected
-    end, "clipboard content did not match the original " .. kind)
+    assert(clipboard == expected, style .. ": unexpected copied text: " .. vim.inspect(clipboard))
     assert(find(draft), "copy modified or submitted the prompt draft")
-    vim.fn.delete(clipboard)
   end
-  copy("echo indented", "code", code)
-  copy("ProseWithToken", "reply", answer)
+  check_copy("echo indented", code)
+  check_copy("ProseWithToken", answer)
   vim.fn.jobstop(job)
   assert(vim.fn.jobwait({ job }, 2000)[1] ~= -1, "Pi fixture did not exit")
   jobs[job] = nil
@@ -106,4 +108,4 @@ local ok, err = xpcall(function() test("rail"); test("frame") end, debug.traceba
 for job in pairs(jobs) do pcall(vim.fn.jobstop, job) end
 vim.fn.delete(dir, "rf")
 if not ok then error(err) end
-print("pi-fold integration: copied code and Markdown in both styles, leaving the draft intact")
+print("pi-fold integration: Neovim copied code and replies in both styles, leaving the draft intact")

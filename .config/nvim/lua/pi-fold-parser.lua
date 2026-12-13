@@ -31,7 +31,7 @@ end
 local TURN_FOLDED = { "▸ took", "▸ running" }
 local TURN_OPEN = { "▾ took", "▾ running" }
 
-function M.turn_marker(line)
+local function turn_marker(line)
   for _, p in ipairs(TURN_FOLDED) do
     if startswith(line, p) then
       return "▸"
@@ -69,7 +69,7 @@ end
 
 -- Cheap recognition for passive reading, not a guard for sending commands.
 function M.has_marker(line)
-  return M.turn_marker(line) ~= nil or group_header(strip_rail(line)) ~= nil
+  return turn_marker(line) ~= nil or group_header(strip_rail(line)) ~= nil
 end
 
 local STATUS = { ["✓"] = true, ["✗"] = true, ["⋯"] = true, ["⊘"] = true }
@@ -140,7 +140,7 @@ function M.analyze(lines)
 
   for ln, raw in ipairs(lines) do
     local line = M.clean(raw)
-    local tm = M.turn_marker(line)
+    local tm = turn_marker(line)
     if tm then
       turn = turn + 1
       members = 0

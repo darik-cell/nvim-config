@@ -6,6 +6,7 @@ for _, plugin in ipairs({ "neo-tree.nvim", "nui.nvim", "plenary.nvim", "nvim-web
   vim.opt.runtimepath:append(lazy .. "/" .. plugin)
 end
 vim.g.mapleader = " "
+require("config.options") -- include the Russian keyboard layout
 vim.opt.swapfile = false
 local dir = vim.fn.tempname()
 vim.fn.mkdir(dir, "p")
@@ -16,6 +17,8 @@ for _, name in ipairs({ md, long, html, txt, pdf, doc, jpg, zip }) do
   vim.fn.writefile({ name }, name)
 end
 vim.fn.mkdir(folder)
+vim.fn.mkdir(".hidden-dir")
+vim.fn.writefile({}, ".hidden.md")
 
 vim.cmd("runtime plugin/neo-tree.lua")
 for _, spec in ipairs(require("plugins")) do
@@ -72,6 +75,18 @@ local function open_tree()
   return state
 end
 local state = open_tree()
+local function check_hidden(visible)
+  assert(vim.wait(2000, function()
+    local text = table.concat(vim.api.nvim_buf_get_lines(state.tree.bufnr, 0, -1, false), "\n")
+    return text:find(txt, 1, true) and (text:find(".hidden.md", 1, true) ~= nil) == visible
+      and (text:find(".hidden-dir", 1, true) ~= nil) == visible
+  end), "expected dotfile and directory visible: " .. tostring(visible))
+end
+check_hidden(true)
+press("H")
+check_hidden(false)
+vim.api.nvim_feedkeys("Р", "mxt", false) -- typed Shift+H in the Russian layout
+check_hidden(true)
 for _, name in ipairs({ folder, txt, md, long, html }) do
   renderer.focus_node(state, dir .. "/" .. name)
   assert(state.tree:get_node().path == dir .. "/" .. name, "could not focus " .. name)

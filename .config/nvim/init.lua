@@ -93,8 +93,7 @@ require("config.attention").setup()
 require("config.keymaps")
 require("config.autocmds")
 require("config.recovery").setup()
--- config.pi_copy owns <leader>cp even when Pi runs inside a shell.
-require("pi-fold").setup({ map_copy = false })
+require("pi-fold").setup()
 
 if verifying then
   vim.g.configs_init_complete = true

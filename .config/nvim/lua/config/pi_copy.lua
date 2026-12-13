@@ -43,6 +43,7 @@ local function body_line(s, framed)
   if framed then s = s:gsub("│$", ""):gsub("┤$", ""):gsub("%s+$", "") end
   -- An expanded turn has a rail in column one. In a closed frame a
   -- code rule meets the left edge at a joint instead of the usual inset.
+  if s == "│" then return "" end -- empty row in an expanded turn
   s = s:gsub("^│", " "):gsub("^├─", "  ─")
   -- On a quote's first row the chip occupies the last cell of padding.
   if chips[s:match("^ *(%S+)│")] then s = " " .. s end
